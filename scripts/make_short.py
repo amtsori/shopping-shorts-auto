@@ -5,8 +5,11 @@
 
   1) Gemini(gemini-3.1-flash-lite)로 25~35초 한국어 쇼츠 대본/자막/제목/설명/태그 생성
   2) edge-tts로 한국어 나레이션(컷별 MP3) 생성
-  3) Pillow로 1080x1920 세로 카드(상단·하단 대가성/AI 고지 배너 포함) 생성
-  4) ffmpeg로 줌/팬 효과 + 나레이션 + (선택)BGM 합성 → output/short.mp4
+  3) 상품 폴더(assets/products/<id>/)에 AI 영상 클립(*.mp4)이 있으면 **클립 모드**:
+     워터마크가 남지 않게 살짝 확대·크롭해 1080x1920/30fps 로 맞추고, 컷별 나레이션
+     길이에 맞춰 늦추거나 잘라 쓴 뒤 투명 오버레이(자막·가격·고지)를 합성
+  4) 클립이 없으면 **정지 카드 모드**: Pillow로 1080x1920 세로 카드 생성 후 줌/팬
+  5) ffmpeg로 나레이션 + (선택)BGM 합성 → output/short.mp4
 
 결과물
   output/script.json      대본·제목·설명·태그·컷별 길이(업로드 스크립트가 읽음)
@@ -64,6 +67,13 @@ LANDING_HINT = "프로필 링크의 링크셀러에서 상품을 확인할 수 �
 # 유튜브 쇼츠 앱 하단 UI(제목·채널·버튼 영역, 약 260px)에 고지 배너가 가리지 않도록
 # 화면 맨 아래에서 이만큼은 아무것도 그리지 않는다.
 SAFE_BOTTOM = 260
+
+# 영상 클립 모드: 원본 클립을 이 배율만큼 키운 뒤 가운데를 잘라 쓴다.
+#  - Kling(01·02)·Vidu(03·04) 무료 플랜의 우측 하단 워터마크가 잘려 나가고,
+#  - 제품 본체는 잘리지 않을 만큼만(좌우 약 4.5%씩) 확대하는 값이다.
+CLIP_ZOOM = 1.09
+# 나레이션이 길 때 클립을 늦출 수 있는 최대 배율(그보다 길면 마지막 프레임을 이어 붙인다)
+CLIP_MAX_SLOW = 1.35
 
 # 카드 본문 배치(화면 좌표). 하단 고지 배너를 올린 만큼 본문도 함께 올려 겹치지 않게 한다.
 CAPTION_CY = 840      # 메인 자막 블록의 세로 중심
@@ -175,6 +185,25 @@ def clean_text(s: str) -> str:
     s = _EMOJI_RE.sub("", str(s or ""))
     s = re.sub(r"[ \t]+", " ", s)
     return s.strip()
+
+
+def find_clips(product_id: str | None) -> list[Path]:
+    """assets/products/<product_id>/ 의 세로 영상 클립을 파일명 순서로 돌려준다.
+
+    Kling·Vidu 등으로 만든 01.mp4, 02.mp4 … 를 그대로 넣어 두면 된다.
+    검수용 파일(_로 시작하거나 이름에 preview 가 들어간 것)은 컷 소스에서 뺀다.
+    """
+    if not product_id:
+        return []
+    folder = ROOT / "assets" / "products" / str(product_id)
+    if not folder.is_dir():
+        return []
+    found = [
+        p for p in folder.iterdir()
+        if p.is_file() and p.suffix.lower() == ".mp4"
+        and not p.name.startswith("_") and "preview" not in p.name.lower()
+    ]
+    return sorted(found, key=lambda p: p.name)
 
 
 # ---------------------------------------------------------------------------
@@ -781,36 +810,38 @@ def build_background(accent: tuple[int, int, int], rng: random.Random,
     return base
 
 
-def draw_card(scene: dict, idx: int, total: int, script: dict, accent: tuple[int, int, int],
-              photo: "Path | None", out_path: Path) -> None:
-    from PIL import Image, ImageDraw
+def _draw_fg(layer, idx: int, total: int, script: dict, accent: tuple[int, int, int],
+             ox: int, oy: int, box_alpha: int = 200) -> None:
+    """상품명 칩·컷 번호·메인 자막·가격/CTA·진행 점을 그린다.
 
-    base = build_background(accent, random.Random(idx * 977 + 13), photo).convert("RGBA")
-    layer = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
+    ox/oy 는 캔버스 안에서 '화면(1080x1920)의 좌상단'이 놓이는 위치다.
+    정지 카드 모드에서는 bleed 여백(OX/OY)을, 영상 오버레이 모드에서는 0을 넘긴다.
+    box_alpha 는 자막 뒤 어두운 판의 불투명도 — 영상 위에서는 조금 낮춰 상품이 비치게 한다.
+    """
+    from PIL import ImageDraw
+
     d = ImageDraw.Draw(layer)
-    cx = CW // 2
-
-    # 상단·하단 고지 배너는 draw_bars() 로 따로 그려 화면에 고정한다(줌에 잘리지 않게).
+    cx = ox + W // 2
 
     # --- 상품명 칩 --------------------------------------------------------
     f_pn = load_font(34, bold=True)
     name_lines = wrap_text(script["product"]["name"], f_pn, W - 190)[:2]
     chip_h = 34 + len(name_lines) * 44
-    d.rounded_rectangle([OX + 40, OY + 176, OX + W - 40, OY + 176 + chip_h], radius=20,
+    d.rounded_rectangle([ox + 40, oy + 176, ox + W - 40, oy + 176 + chip_h], radius=20,
                         fill=(12, 16, 26, 190), outline=(*accent, 150), width=2)
-    yy = OY + 186
+    yy = oy + 186
     for line in name_lines:
-        d.text((OX + 66, yy), line, font=f_pn, fill=(236, 240, 250, 255))
+        d.text((ox + 66, yy), line, font=f_pn, fill=(236, 240, 250, 255))
         yy += 44
 
     # --- 컷 번호(고스트) --------------------------------------------------
     f_num = load_font(150, bold=True)
     num = f"{idx + 1:02d}"
-    d.text((OX + W - 60 - f_num.getlength(num), OY + 272), num, font=f_num,
+    d.text((ox + W - 60 - f_num.getlength(num), oy + 272), num, font=f_num,
            fill=(255, 255, 255, 26))
 
     # --- 메인 자막 --------------------------------------------------------
-    caption = scene["caption"]
+    caption = script["scenes"][idx]["caption"]
     max_w = W - 190
     f_cap, cap_lines, line_h = fit_block(
         caption, max_w, 560, [166, 150, 136, 122, 110, 98, 88], bold=True
@@ -822,14 +853,14 @@ def draw_card(scene: dict, idx: int, total: int, script: dict, accent: tuple[int
     box_w = min(max(box_w, 320), W - 60)
     x0 = cx - box_w // 2
     d.rounded_rectangle(
-        [x0, OY + top - pad_y, x0 + box_w, OY + top + block_h + pad_y - 6],
-        radius=28, fill=(8, 11, 20, 200),
+        [x0, oy + top - pad_y, x0 + box_w, oy + top + block_h + pad_y - 6],
+        radius=28, fill=(8, 11, 20, box_alpha),
     )
-    d.rounded_rectangle([x0, OY + top - pad_y, x0 + 12, OY + top + block_h + pad_y - 6],
+    d.rounded_rectangle([x0, oy + top - pad_y, x0 + 12, oy + top + block_h + pad_y - 6],
                         radius=6, fill=(*accent, 255))
     for i, line in enumerate(cap_lines):
         lw = f_cap.getlength(line)
-        d.text((cx - lw / 2, OY + top + i * line_h), line, font=f_cap,
+        d.text((cx - lw / 2, oy + top + i * line_h), line, font=f_cap,
                fill=(255, 255, 255, 255), stroke_width=6, stroke_fill=(0, 0, 0, 235))
 
     # --- 가격 / CTA -------------------------------------------------------
@@ -842,30 +873,36 @@ def draw_card(scene: dict, idx: int, total: int, script: dict, accent: tuple[int
         cw = f_cta.getlength(cta)
         pill_w, pill_h = cw + 110, 112
         px0 = cx - pill_w // 2
-        py0 = OY + CTA_Y
+        py0 = oy + CTA_Y
         d.rounded_rectangle([px0, py0, px0 + pill_w, py0 + pill_h], radius=pill_h // 2,
                             fill=(*accent, 255))
         d.text((px0 + 55, py0 + 22), cta, font=f_cta, fill=(12, 15, 24, 255))
         small = f"{script['product']['name'][:22]} · {price_txt}"
         f_small = load_font(36, bold=True)
         sw = f_small.getlength(small)
-        d.text((cx - sw / 2, py0 + pill_h + 26), small, font=f_small,
-               fill=(232, 236, 245, 235))
+        sy = py0 + pill_h + 20
+        d.rounded_rectangle([cx - sw / 2 - 22, sy - 8, cx + sw / 2 + 22, sy + 52],
+                            radius=16, fill=(6, 8, 14, 190))
+        d.text((cx - sw / 2, sy), small, font=f_small,
+               fill=(232, 236, 245, 240))
     else:
         pw = f_price.getlength(price_txt)
         pill_w, pill_h = pw + 96, 122
         px0 = cx - pill_w // 2
-        py0 = OY + PRICE_Y
+        py0 = oy + PRICE_Y
         d.rounded_rectangle([px0, py0, px0 + pill_w, py0 + pill_h], radius=24,
                             fill=(*accent, 245))
         d.text((px0 + 48, py0 + 14), price_txt, font=f_price, fill=(12, 15, 24, 255))
         f_lab = load_font(34, bold=True)
         lab = "쿠팡 가격"
         lw = f_lab.getlength(lab)
-        d.text((cx - lw / 2, py0 + pill_h + 22), lab, font=f_lab, fill=(210, 216, 228, 200))
+        ly = py0 + pill_h + 16
+        d.rounded_rectangle([cx - lw / 2 - 20, ly - 6, cx + lw / 2 + 20, ly + 46],
+                            radius=14, fill=(6, 8, 14, 175))
+        d.text((cx - lw / 2, ly), lab, font=f_lab, fill=(214, 220, 232, 235))
 
     # --- 컷 진행 점 (하단 고지 배너 바로 위) ------------------------------
-    dots_y = OY + notice_bar_geometry()[3] - 50
+    dots_y = oy + notice_bar_geometry()[3] - 50
     gap, r = 30, 7
     start_x = cx - ((total - 1) * gap) // 2
     for i in range(total):
@@ -875,9 +912,87 @@ def draw_card(scene: dict, idx: int, total: int, script: dict, accent: tuple[int
         else:
             d.ellipse([x - r, dots_y - r, x + r, dots_y + r], fill=(255, 255, 255, 90))
 
+
+def draw_card(scene: dict, idx: int, total: int, script: dict, accent: tuple[int, int, int],
+              photo: "Path | None", out_path: Path) -> None:
+    from PIL import Image
+
+    base = build_background(accent, random.Random(idx * 977 + 13), photo).convert("RGBA")
+    layer = Image.new("RGBA", (CW, CH), (0, 0, 0, 0))
+    # 상단·하단 고지 배너는 draw_bars() 로 따로 그려 화면에 고정한다(줌에 잘리지 않게).
+    _draw_fg(layer, idx, total, script, accent, OX, OY, box_alpha=200)
+
     out = Image.alpha_composite(base, layer).convert("RGB")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out.save(out_path, "PNG", optimize=True)
+
+
+def draw_overlay(scene: dict, idx: int, total: int, script: dict, accent: tuple[int, int, int],
+                 out_path: Path) -> None:
+    """움직이는 영상 위에 얹을 투명 오버레이(W×H, RGBA)를 만든다.
+
+    상단 '광고 · AI 생성 영상' 바, 하단 대가성 고지 패널, 자막·가격·CTA 를 한 장에 담아
+    ffmpeg overlay 로 합성한다. 영상이 움직여도 글자는 정지 상태로 선명하게 남는다.
+    """
+    from PIL import Image, ImageDraw
+
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+
+    # --- 상단 바: 광고·AI 생성 표시 ---------------------------------------
+    d.rectangle([0, 0, W, 104], fill=(6, 8, 14, 238))
+    d.rectangle([0, 104, W, 110], fill=(*accent, 255))
+    f_top = load_font(34, bold=True)
+    d.text((40, 33), NOTICE_TOP, font=f_top, fill=(255, 255, 255, 255))
+    f_ch = load_font(30, bold=True)
+    ch_w = f_ch.getlength(CHANNEL_NAME)
+    d.text((W - 40 - ch_w, 36), CHANNEL_NAME, font=f_ch, fill=(*accent, 255))
+
+    # --- 하단 스크림: 아래로 갈수록 짙어져 글자를 살리고 워터마크를 가린다 ---
+    scrim = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    ds = ImageDraw.Draw(scrim)
+    scrim_top, scrim_full = 1320, 1580
+    for y in range(scrim_top, H):
+        if y < scrim_full:
+            a = int(252 * ((y - scrim_top) / (scrim_full - scrim_top)) ** 1.35)
+        else:
+            a = 252
+        ds.line([(0, y), (W, y)], fill=(6, 8, 14, a))
+    img = Image.alpha_composite(img, scrim)
+    d = ImageDraw.Draw(img)
+
+    # --- 하단 고지 패널: 화면 끝까지 이어 붙여 아래쪽 워터마크를 완전히 덮는다 ---
+    f_notice, n_lines, bar_h, bar_top = notice_bar_geometry()
+    d.rounded_rectangle([24, bar_top, W - 24, H], radius=18,
+                        corners=(True, True, False, False), fill=(6, 8, 14, 248))
+    d.rectangle([24, bar_top, W - 24, bar_top + 4], fill=(*accent, 220))
+    ny = bar_top + 30
+    for line in n_lines:
+        lw = f_notice.getlength(line)
+        d.text(((W - lw) / 2, ny), line, font=f_notice, fill=(226, 230, 240, 255))
+        ny += 40
+    f_small2 = load_font(26, bold=False)
+    sub = f"{CHANNEL_NAME} · 광고 표시 · AI 음성"
+    sw = f_small2.getlength(sub)
+    d.text(((W - sw) / 2, ny + 6), sub, font=f_small2, fill=(150, 158, 176, 235))
+
+    # --- 자막·가격·CTA (영상 위라 판을 조금 투명하게) ---------------------
+    _draw_fg(img, idx, total, script, accent, 0, 0, box_alpha=168)
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    img.save(out_path, "PNG", optimize=True)
+
+
+def render_overlays(script: dict, accent: tuple[int, int, int], cards_dir: Path) -> list[Path]:
+    """컷별 투명 오버레이 PNG를 만들어 경로 목록을 돌려준다."""
+    cards_dir.mkdir(parents=True, exist_ok=True)
+    paths: list[Path] = []
+    total = len(script["scenes"])
+    for i in range(total):
+        out = cards_dir / f"overlay_{i:02d}.png"
+        draw_overlay(script["scenes"][i], i, total, script, accent, out)
+        paths.append(out)
+    return paths
 
 
 def notice_bar_geometry():
@@ -981,13 +1096,89 @@ def build_clip(card: Path, bars: Path, dur: float, idx: int, out: Path) -> None:
     ])
 
 
+def build_video_clip(src: Path, dur: float, idx: int, overlay: Path, out: Path) -> None:
+    """AI 영상 클립 1개 → 나레이션 길이(dur)에 맞춘 1080x1920/30fps 클립.
+
+    - 확대(CLIP_ZOOM) 후 가운데 크롭: 좌우·아래 끝의 워터마크가 화면 밖으로 나간다.
+    - 클립이 짧으면 천천히 늘려 재생(최대 CLIP_MAX_SLOW 배)하고, 그래도 모자라면
+      마지막 프레임을 이어 붙여서 나레이션이 잘리지 않게 한다.
+    - 클립이 길면 나레이션에 필요한 만큼만 잘라 쓴다.
+    """
+    ff = which_ffmpeg()
+    src_dur = media_duration(src)
+    if src_dur <= 0:
+        die(f"영상 클립 길이를 읽지 못했습니다: {src}")
+
+    k = dur / src_dur
+    filters = [
+        f"scale=w={int(W * CLIP_ZOOM)}:h={int(H * CLIP_ZOOM)}:force_original_aspect_ratio=increase",
+        f"crop={W}:{H}:(iw-{W})/2:(ih-{H})*0.45",
+        "setsar=1",
+    ]
+    pad = 0.0
+    if k > 1.005:
+        slow = min(k, CLIP_MAX_SLOW)
+        filters.append(f"setpts={slow:.4f}*PTS")
+        pad = max(0.0, dur - src_dur * slow)
+    filters.append(f"fps={FPS}")
+    if pad > 0.05:
+        filters.append(f"tpad=stop_mode=clone:stop_duration={pad:.3f}")
+    filters += [f"trim=duration={dur:.3f}", "setpts=PTS-STARTPTS", "format=yuv420p"]
+
+    fc = (
+        "[0:v]" + ",".join(filters) + "[bg];"
+        "[bg][1:v]overlay=0:0:format=auto:eof_action=repeat,format=yuv420p[out]"
+    )
+    run([
+        ff, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(src), "-i", str(overlay),
+        "-filter_complex", fc, "-map", "[out]", "-an",
+        "-t", f"{dur:.3f}", "-r", str(FPS),
+        "-c:v", "libx264", "-preset", "veryfast", "-crf", "19",
+        "-pix_fmt", "yuv420p", "-movflags", "+faststart", str(out),
+    ])
+
+
+def trim_trailing_silence(src: Path, out: Path) -> Path:
+    """나레이션 끝에 붙는 긴 무음(edge-tts는 약 1초)을 덜어 낸다.
+
+    이걸 남겨 두면 컷이 바뀔 때마다 1초 넘게 화면만 넘어가는 구간이 생긴다.
+    """
+    ff = which_ffmpeg()
+    run([
+        ff, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(src),
+        "-af", "areverse,silenceremove=start_periods=1:start_duration=0.05:"
+               "start_threshold=-45dB,areverse",
+        "-c:a", "libmp3lame", "-q:a", "4", str(out),
+    ])
+    return out
+
+
+def pad_audio(src: Path, extra: float, out: Path) -> Path:
+    """나레이션 뒤에 여백(초)을 붙여 컷 경계와 음성 시작을 맞춘다.
+
+    중간 파일은 WAV로 쓴다. MP3는 파일마다 인코더 지연이 붙어 이어 붙일수록
+    음성이 조금씩 늦어지기 때문이다(최종 영상에서 AAC로 한 번만 인코딩).
+    """
+    ff = which_ffmpeg()
+    dur = media_duration(src) + extra
+    run([
+        ff, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(src), "-af", f"apad=pad_dur={extra:.3f}",
+        "-t", f"{dur:.3f}", "-c:a", "pcm_s16le", "-ar", "44100", str(out),
+    ])
+    return out
+
+
 def concat_files(files: list[Path], out: Path, work: Path, audio: bool = False) -> None:
     ff = which_ffmpeg()
     lst = work / ("audio_list.txt" if audio else "video_list.txt")
     lst.write_text("".join(f"file '{f.resolve().as_posix()}'\n" for f in files), encoding="utf-8")
     if audio:
+        acodec = ["-c:a", "pcm_s16le"] if out.suffix.lower() == ".wav" else ["-c:a", "libmp3lame", "-q:a", "4"]
         run([ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
-             "-i", str(lst), "-c:a", "libmp3lame", "-q:a", "4", str(out)])
+             "-i", str(lst), *acodec, str(out)])
     else:
         run([ff, "-y", "-hide_banner", "-loglevel", "error", "-f", "concat", "-safe", "0",
              "-i", str(lst), "-c", "copy", str(out)])
@@ -1063,6 +1254,8 @@ def main() -> None:
                     help="나레이션 기본 속도(예: +0%%, -4%%). 길면 자동으로 올려 재생성합니다")
     ap.add_argument("--accent", default=None, help="강조색(#RRGGBB)")
     ap.add_argument("--out-dir", default=str(ROOT / "output"))
+    ap.add_argument("--force-cards", action="store_true",
+                    help="영상 클립이 있어도 정지 카드 모드로 렌더링")
     ap.add_argument("--mark-used", nargs="?", const="auto", default=None,
                     help="상품 큐의 used 를 true 로 저장하고 종료. 값이 없으면 output/meta.json 의 상품 ID를 쓴다")
     args = ap.parse_args()
@@ -1099,6 +1292,7 @@ def main() -> None:
     (out_dir / "cards").mkdir(exist_ok=True)
     (out_dir / "audio").mkdir(exist_ok=True)
 
+    source = "script"
     if args.script:
         script = json.loads(Path(args.script).read_text(encoding="utf-8"))
         log(f"[대본] {args.script} 를 사용합니다(대본 생성 생략).")
@@ -1126,7 +1320,22 @@ def main() -> None:
     accent = hex_rgb(accent_hex)
 
     log("[나레이션] edge-tts 생성 중...")
-    clips = synthesize(script["scenes"], args.voice, args.rate, out_dir / "audio")
+
+    def _tighten(items: list[tuple[Path, float]]) -> list[tuple[Path, float]]:
+        """나레이션 끝 무음을 덜고 실제 말소리 길이로 다시 쟈다."""
+        tight: list[tuple[Path, float]] = []
+        for i, (p, d) in enumerate(items):
+            q = (out_dir / "audio") / f"tight_{i:02d}.mp3"
+            try:
+                trim_trailing_silence(p, q)
+                nd = media_duration(q)
+            except Exception as e:
+                log(f"[TTS] {i + 1}컷 끝 무음 정리 건너뜀: {type(e).__name__}: {e}")
+                nd = 0.0
+            tight.append((q, nd) if nd > 0.4 else (p, d))
+        return tight
+
+    clips = _tighten(synthesize(script["scenes"], args.voice, args.rate, out_dir / "audio"))
 
     # 목표 길이(약 30초)에 맞추기 위해 필요하면 같은 대본을 조금 빠른 속도로 한 번만 다시 읽는다.
     used_rate = fmt_rate(parse_rate(args.rate))
@@ -1138,7 +1347,8 @@ def main() -> None:
         new_rate = min(max(int(round((need - 1) * 90)) + base, base), 20)
         if new_rate > base:
             log(f"[길이] 나레이션 {speech:.1f}초 — 속도 {used_rate} → {fmt_rate(new_rate)} 로 다시 생성합니다.")
-            clips = synthesize(script["scenes"], args.voice, fmt_rate(new_rate), out_dir / "audio")
+            clips = _tighten(
+                synthesize(script["scenes"], args.voice, fmt_rate(new_rate), out_dir / "audio")) 
             used_rate = fmt_rate(new_rate)
             speech = sum(d for _, d in clips)
 
@@ -1153,31 +1363,52 @@ def main() -> None:
     durations = [max(d + 0.30, 2.0) for _, d in clips]
     durations[-1] += 0.45
     total = sum(durations)
-    if total < 25.0:  # 25초 미만이면 컷마다 고르게 늘려 최소 길이를 맞춘다
-        extra = (25.0 - total) / len(durations)
+    if total < 21.0:  # 21초 미만이면 컷마다 고르게 늘려 최소 길이를 맞춘다
+        extra = (21.0 - total) / len(durations)
         durations = [d + extra for d in durations]
         total = sum(durations)
     if total > 40.0:
         log(f"[경고] 총 길이 {total:.1f}초 — 40초를 넘습니다. 대본을 줄이려면 --script 로 수정 후 재렌더링하세요.")
     log(f"[길이] 총 {total:.1f}초 (컷별 {[round(d, 1) for d in durations]})")
 
-    log("[카드] 1080x1920 이미지 생성 중...")
-    cards, bars = render_cards(script, accent, out_dir / "cards")
-
     work = out_dir / "_tmp"
     work.mkdir(exist_ok=True)
-    log("[렌더] 컷별 클립 생성...")
-    video_clips = []
-    for i, (card, dur) in enumerate(zip(cards, durations)):
-        clip = work / f"clip_{i:02d}.mp4"
-        build_clip(card, bars, dur, i, clip)
-        video_clips.append(clip)
+
+    product_id = (script.get("product") or {}).get("id")
+    sources = [] if args.force_cards else find_clips(product_id)
+    video_clips: list[Path] = []
+    if sources:
+        log(f"[영상] AI 영상 클립 {len(sources)}개를 컷 소스로 사용합니다 "
+            f"(확대·크롭 {CLIP_ZOOM:.2f}배, 워터마크 제거).")
+        overlays = render_overlays(script, accent, out_dir / "cards")
+        for i, dur in enumerate(durations):
+            src = sources[i % len(sources)]  # 컷이 더 많으면 클립을 순서대로 다시 쓴다
+            clip = work / f"clip_{i:02d}.mp4"
+            build_video_clip(src, dur, i, overlays[i], clip)
+            log(f"  · {i + 1}컷 {src.name} → {dur:.1f}초")
+            video_clips.append(clip)
+        mode = "clip"
+    else:
+        log("[카드] 1080x1920 이미지 생성 중...")
+        cards, bars = render_cards(script, accent, out_dir / "cards")
+        log("[렌더] 컷별 클립 생성(정지 카드 줌/팬)...")
+        for i, (card, dur) in enumerate(zip(cards, durations)):
+            clip = work / f"clip_{i:02d}.mp4"
+            build_clip(card, bars, dur, i, clip)
+            video_clips.append(clip)
+        mode = "card"
 
     silent = work / "silent.mp4"
     concat_files(video_clips, silent, work, audio=False)
 
-    narration = work / "narration.mp3"
-    concat_files([p for p, _ in clips], narration, work, audio=True)
+    # 컷별 나레이션 뒤에 (컷 길이 - 말소리 길이)만큼 여백을 붙여 이어 붙인다.
+    # 그래야 컷이 바뀌는 순간에 그 컷의 나레이션이 정확히 시작된다(자막·음성 밀림 없음).
+    padded: list[Path] = []
+    for i, (p, d) in enumerate(clips):
+        out_p = work / f"voice_pad_{i:02d}.wav"
+        padded.append(pad_audio(p, max(0.0, durations[i] - d), out_p))
+    narration = work / "narration.wav"
+    concat_files(padded, narration, work, audio=True)
 
     if source == "queue":
         log("[큐] 이번 편 상품: "
@@ -1191,6 +1422,9 @@ def main() -> None:
     script["audio"] = {"voice": args.voice, "rate": used_rate,
                        "scene_durations": [round(d, 2) for d in durations],
                        "total_seconds": round(media_duration(final), 2)}
+    script["visual_mode"] = mode
+    if mode == "clip":
+        script["video_sources"] = [p.name for p in sources]
     (out_dir / "script.json").write_text(
         json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
 
@@ -1199,6 +1433,7 @@ def main() -> None:
 
 - **상품**: {script['product']['name']} / {won(script['product'].get('price', 0))}
 - **영상**: `{final}` ({script['audio']['total_seconds']}초, {size_mb:.1f}MB, 1080x1920/30fps)
+- **화면 모드**: {'AI 영상 클립' if mode == 'clip' else '정지 카드'} ({", ".join(p.name for p in sources) if mode == 'clip' else 'assets/images 배경'})
 - **제목**: {script['title']}
 - **컷 수**: {len(script['scenes'])}컷
 - **고지(화면·설명란 자동 포함)**: {NOTICE_VISUAL}
