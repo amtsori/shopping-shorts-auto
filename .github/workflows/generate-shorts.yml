@@ -36,9 +36,10 @@ on:
         description: "TTS 목소리"
         required: false
         default: "ko-KR-SunHiNeural"
-  schedule:
-    # UTC 00:00 화·금 = KST 09:00 화·금
-    - cron: "0 0 * * 2,5"
+  # [일시 중지] 상품 이미지·AI 영상 퀄리티 개선 완료 전까지 자동 실행 중지
+  # schedule:
+  #   # UTC 00:00 화·금 = KST 09:00 화·금
+  #   - cron: "0 0 * * 2,5"
 
 permissions:
   contents: write   # 업로드 성공 후 data/products.json 의 used=true 를 자동 커밋·푸시하기 위해 필요
