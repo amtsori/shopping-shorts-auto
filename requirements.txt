@@ -1,0 +1,15 @@
+# 오늘의 쇼핑픽 쇼츠 생성 — GitHub Actions / 로컬 공통
+
+# 대본 생성(Gemini REST 호출용)
+requests>=2.31,<3
+
+# 나레이션(TTS)
+edge-tts>=6.1.10,<8
+
+# 카드 이미지
+Pillow>=10.2,<14
+
+# 유튜브 비공개 업로드(OAuth)
+google-api-python-client>=2.100,<3
+google-auth>=2.23,<3
+google-auth-httplib2>=0.1.1,<1
