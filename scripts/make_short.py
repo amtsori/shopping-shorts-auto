@@ -77,6 +77,7 @@ CLIP_MAX_SLOW = 1.35
 
 # 카드 본문 배치(화면 좌표). 하단 고지 배너를 올린 만큼 본문도 함께 올려 겹치지 않게 한다.
 CAPTION_CY = 840      # 메인 자막 블록의 세로 중심
+CAPTION_CY_CLIP = 700 # 영상 클립 모드에서는 제품 로고·본체를 가리지 않게 조금 위로
 PRICE_Y = 1190        # 가격/CTA 알약의 위쪽 좌표(마지막 컷 CTA는 CTA_Y)
 CTA_Y = 1198
 
@@ -811,7 +812,7 @@ def build_background(accent: tuple[int, int, int], rng: random.Random,
 
 
 def _draw_fg(layer, idx: int, total: int, script: dict, accent: tuple[int, int, int],
-             ox: int, oy: int, box_alpha: int = 200) -> None:
+             ox: int, oy: int, box_alpha: int = 200, caption_cy: int = CAPTION_CY) -> None:
     """상품명 칩·컷 번호·메인 자막·가격/CTA·진행 점을 그린다.
 
     ox/oy 는 캔버스 안에서 '화면(1080x1920)의 좌상단'이 놓이는 위치다.
@@ -847,7 +848,7 @@ def _draw_fg(layer, idx: int, total: int, script: dict, accent: tuple[int, int, 
         caption, max_w, 560, [166, 150, 136, 122, 110, 98, 88], bold=True
     )
     block_h = len(cap_lines) * line_h
-    top = CAPTION_CY - block_h // 2
+    top = caption_cy - block_h // 2
     pad_x, pad_y = 46, 40
     box_w = max(f_cap.getlength(l) for l in cap_lines) + pad_x * 2
     box_w = min(max(box_w, 320), W - 60)
@@ -977,7 +978,9 @@ def draw_overlay(scene: dict, idx: int, total: int, script: dict, accent: tuple[
     d.text(((W - sw) / 2, ny + 6), sub, font=f_small2, fill=(150, 158, 176, 235))
 
     # --- 자막·가격·CTA (영상 위라 판을 조금 투명하게) ---------------------
-    _draw_fg(img, idx, total, script, accent, 0, 0, box_alpha=168)
+    # 자막은 정지 카드보다 위쪽에 둔다 — 영상에서는 제품 로고·본체가 가운데·아래에 있어서
+    # 자막을 내리면 제품이 가려진다.
+    _draw_fg(img, idx, total, script, accent, 0, 0, box_alpha=168, caption_cy=CAPTION_CY_CLIP)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     img.save(out_path, "PNG", optimize=True)
