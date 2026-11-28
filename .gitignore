@@ -1,0 +1,16 @@
+# 실행 결과물은 저장소에 올리지 않습니다
+output/
+state/
+.oauth_state.json
+
+# 인증 파일 — 절대 커밋 금지
+client_secret*.json
+token*.json
+.env
+
+# 로컬 환경
+__pycache__/
+*.pyc
+.venv/
+venv/
+.DS_Store
