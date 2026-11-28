@@ -1,0 +1,165 @@
+name: 오늘의 쇼핑픽 쇼츠 생성
+
+# 실행 방법
+#  1) 수동: Actions 탭 > 이 워크플로 > Run workflow > 상품 입력(선택) > Run workflow
+#  2) 자동: 매주 화·금 09:00(KST) — data/products.json 큐의 다음 상품으로 1편
+# 결과: 비공개(private) 영상 1편 + Actions Artifact(output/) + 실행 요약 화면
+
+on:
+  workflow_dispatch:
+    inputs:
+      product_index:
+        description: "data/products.json 상품 번호(1부터). 비우면 자동 선택"
+        required: false
+        default: ""
+      product_name:
+        description: "수동 입력: 상품명 (비우면 큐에서 선택)"
+        required: false
+        default: ""
+      product_price:
+        description: "수동 입력: 가격(숫자만, 예: 40400)"
+        required: false
+        default: ""
+      product_features:
+        description: "수동 입력: 특징 (| 또는 줄바꿈으로 구분)"
+        required: false
+        default: ""
+      product_url:
+        description: "수동 입력: 쿠팡 상품(또는 검색) URL"
+        required: false
+        default: ""
+      render_only:
+        description: "업로드 없이 영상만 만들기 (true/false)"
+        required: false
+        default: "false"
+      voice:
+        description: "TTS 목소리"
+        required: false
+        default: "ko-KR-SunHiNeural"
+  schedule:
+    # UTC 00:00 화·금 = KST 09:00 화·금
+    - cron: "0 0 * * 2,5"
+
+permissions:
+  contents: write   # 업로드 성공 후 data/products.json 의 used=true 를 자동 커밋·푸시하기 위해 필요
+
+concurrency:
+  group: shopping-shorts
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: 저장소 받기
+        uses: actions/checkout@v4
+
+      - name: Python 준비
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+
+      - name: ffmpeg + 한글 폰트 설치
+        run: |
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends \
+            ffmpeg fonts-noto-cjk fonts-noto-color-emoji
+          ffmpeg -version | head -n 1
+          fc-list | grep -i -m 3 "Noto Sans CJK" || true
+
+      - name: 파이썬 패키지 설치
+        run: pip install -r requirements.txt
+
+      - name: 대본 생성 + 나레이션 + 렌더링
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          TTS_VOICE: ${{ github.event.inputs.voice || 'ko-KR-SunHiNeural' }}
+          IN_INDEX: ${{ github.event.inputs.product_index }}
+          IN_NAME: ${{ github.event.inputs.product_name }}
+          IN_PRICE: ${{ github.event.inputs.product_price }}
+          IN_FEATURES: ${{ github.event.inputs.product_features }}
+          IN_URL: ${{ github.event.inputs.product_url }}
+        run: |
+          set -o pipefail
+          ARGS=()
+          if [ -n "$IN_INDEX" ]; then ARGS+=(--index "$IN_INDEX"); fi
+          if [ -n "$IN_NAME" ]; then ARGS+=(--name "$IN_NAME"); fi
+          if [ -n "$IN_PRICE" ]; then ARGS+=(--price "$IN_PRICE"); fi
+          if [ -n "$IN_FEATURES" ]; then ARGS+=(--features "$IN_FEATURES"); fi
+          if [ -n "$IN_URL" ]; then ARGS+=(--url "$IN_URL"); fi
+          echo "실행 인자: ${ARGS[*]:-없음(큐 자동 선택)}"
+          python scripts/make_short.py "${ARGS[@]}"
+
+      - name: 유튜브 비공개 업로드
+        if: ${{ github.event.inputs.render_only != 'true' }}
+        env:
+          YOUTUBE_CLIENT_ID: ${{ secrets.YOUTUBE_CLIENT_ID }}
+          YOUTUBE_CLIENT_SECRET: ${{ secrets.YOUTUBE_CLIENT_SECRET }}
+          YOUTUBE_REFRESH_TOKEN: ${{ secrets.YOUTUBE_REFRESH_TOKEN }}
+        run: |
+          python scripts/upload_youtube.py \
+            --file output/short.mp4 \
+            --meta output/script.json \
+            --privacy private
+
+      # 업로드까지 성공한 뒤에만 큐 상품을 used=true 로 표시하고 저장소에 반영한다.
+      # (렌더만 한 경우·업로드 실패한 경우에는 큐를 건드리지 않는다)
+      - name: 사용한 상품 used=true 표시 + 자동 커밋
+        if: ${{ github.event.inputs.render_only != 'true' && success() }}
+        run: |
+          set -uo pipefail
+          if [ ! -f output/meta.json ]; then
+            echo "::warning::output/meta.json 이 없어 used 표시를 건너뜁니다."
+            exit 0
+          fi
+
+          python scripts/make_short.py --mark-used || {
+            echo "::warning::used 표시 중 오류 — 큐는 그대로 둡니다. (영상은 이미 업로드됨)"
+            exit 0
+          }
+
+          if git diff --quiet -- data/products.json; then
+            echo "data/products.json 변경 없음 — 커밋하지 않습니다."
+            exit 0
+          fi
+
+          PRODUCT_ID=$(python -c "import json;print(json.load(open('output/meta.json',encoding='utf-8')).get('product_id') or 'unknown')")
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add data/products.json
+          git commit -m "chore(queue): ${PRODUCT_ID} used=true (쇼츠 비공개 업로드 완료)"
+
+          git pull --rebase --autostash origin "${GITHUB_REF_NAME}" >/dev/null 2>&1 || true
+          for i in 1 2 3; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "[큐] ${PRODUCT_ID} used=true 커밋·푸시 완료"
+              break
+            fi
+            echo "::warning::푸시 재시도 ${i}/3 — 원격 변경을 다시 받아봅니다."
+            sleep 5
+            git pull --rebase --autostash origin "${GITHUB_REF_NAME}" >/dev/null 2>&1 || true
+            [ "$i" = "3" ] && echo "::warning::자동 커밋을 원격에 올리지 못했습니다. 다음 실행 전에 GitHub에서 data/products.json 을 직접 확인하세요."
+          done
+
+      - name: 실행 요약
+        if: always()
+        run: |
+          if [ -f output/summary.md ]; then cat output/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
+
+      - name: 결과 파일 보관(Artifact)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: short-${{ github.run_number }}-${{ github.run_id }}
+          path: |
+            output/short.mp4
+            output/script.json
+            output/captions.srt
+            output/summary.md
+            output/meta.json
+            output/cards/
+          if-no-files-found: warn
+          retention-days: 14
